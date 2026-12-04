@@ -11,6 +11,7 @@ from pathlib import Path
 import secrets
 import shutil
 import socket
+import sqlite3
 import subprocess
 import time
 import uuid
@@ -150,6 +151,25 @@ def main():
         process, work = start(args.hbbs, 'signed-server', port)
         public = base64.b64decode((work / 'id_ed25519.pub').read_bytes().strip(), validate=True)
         assert len(public) == 32
+        # Inject a durable write failure in this owned isolated database.
+        rejected_id = '910505'
+        with sqlite3.connect(work / 'db_v2.sqlite3') as fault:
+            fault.execute("CREATE TRIGGER reject_registration BEFORE INSERT ON peer WHEN NEW.id = '910505' BEGIN SELECT RAISE(ABORT, 'test write failure'); END")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+            peer.bind((ip, 0))
+            peer.settimeout(3)
+            request = field(1, rejected_id) + field(2, uuid.uuid4().bytes) + field(3, secrets.token_bytes(32))
+            peer.sendto(field(15, request), (ip, port))
+            assert fields(fields(peer.recv(65536))[16]).get(1, 0) == 7, 'Failed durable registration was acknowledged as success'
+        failure_nonce = secrets.token_bytes(32)
+        assert verify(public, [rejected_id], failure_nonce, query(port, [rejected_id], failure_nonce)) == [False]
+        with sqlite3.connect(work / 'db_v2.sqlite3') as fault:
+            assert fault.execute('SELECT COUNT(*) FROM peer WHERE id = ?', (rejected_id,)).fetchone()[0] == 0
+            fault.execute('DROP TRIGGER reject_registration')
+        register(port, rejected_id)
+        recovered_nonce = secrets.token_bytes(32)
+        assert verify(public, [rejected_id], recovered_nonce, query(port, [rejected_id], recovered_nonce)) == [True]
+        record('REGISTRATION_FAILED_WRITE_IS_REJECTED_AND_RETRY_RECOVERS_PASS')
         ids = ['910101', '910202', '910303']
         register(port, ids[0])
         register(port, ids[2])
